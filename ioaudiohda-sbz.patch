@@ -1,0 +1,312 @@
+diff --git a/IOAudioHDA/IOAudioHDAController.cpp b/IOAudioHDA/IOAudioHDAController.cpp
+index 2d38046..e302c91 100644
+--- a/IOAudioHDA/IOAudioHDAController.cpp
++++ b/IOAudioHDA/IOAudioHDAController.cpp
+@@ -149,6 +149,8 @@ IOService *IOAudioHDAController::probe(IOService *provider, SInt32 *score) {
+         return nullptr;
+     }
+     IOPCIDevice *device = OSDynamicCast(IOPCIDevice, provider);
++    if (!device || device->configRead16(kIOPCIConfigSubSystemVendorID) != 0x1102 ||
++        device->configRead16(kIOPCIConfigSubSystemID) != 0x0010) return nullptr;
+     if (device && device->configRead16(kIOPCIConfigVendorID) == 0x1002) {
+         uint16_t deviceID = device->configRead16(kIOPCIConfigDeviceID);
+         if (isNativeRadeonGPUAudio(deviceID)) {
+@@ -658,6 +660,7 @@ OSDictionary *IOAudioHDAController::probeCodec(uint32_t address) {
+                 codec->subsystemID = subsystem;
+                 codecs[numCodecs++] = codec;
+ 
++                initializeSoundBlasterZ(*codec);
+                 OSArray *widgets = probeWidgets(codec);
+                 if (widgets) {
+                     group->setObject("Widgets", widgets);
+@@ -709,6 +712,12 @@ OSArray *IOAudioHDAController::probeWidgets(hda::Codec *codec) {
+ 
+         if (widget->type == hda::kWidgetPin) {
+             sendVerb(codec->address, node, hda::kVerbGetConfigDefault, 0, &widget->config);
++            if (soundBlasterZReady && codec->vendorID == 0x11020011) {
++                // Give the stereo pair and rear headphone jack their board pin defaults.
++                if (node == 0x0b) widget->config = 0x01017010;
++                if (node == 0x0f) widget->config = 0x0221701f;
++                if (node == 0x10 || node == 0x11) widget->config = 0x400000f0;
++            }
+             getParameter(codec->address, node, hda::kParamPinCaps, &widget->pinCaps);
+             char pin[96];
+             snprintf(pin, sizeof(pin), " pincaps=0x%08x cfg=0x%08x [%s %s]",
+@@ -1051,6 +1060,7 @@ void IOAudioHDAController::publishVolume(const char *key, uint32_t codec, uint32
+ }
+ 
+ bool IOAudioHDAController::getVolumeRange(bool input, int group, uint32_t *numSteps, uint32_t *stepSize, uint32_t *offset) const {
++    if (!input && soundBlasterZReady) return false;
+     if (input) {
+         if (!hasInputVolume) return false;
+         *numSteps = inputSteps;
+@@ -1141,7 +1151,22 @@ bool IOAudioHDAController::dacShared(int index) const {
+     return false;
+ }
+ 
+-void IOAudioHDAController::startConverters(bool input, int group, uint8_t streamTag) {
++uint32_t IOAudioHDAController::soundBlasterZOutputRates(int group) {
++    if (!soundBlasterZReady || !splitOutputs || !outputPathValid[group]) return 0;
++    const auto &path = outputPaths[group];
++    if (path.pin != 0x0b && path.pin != 0x0f) return 0;
++    const hda::Codec *codec = findCodec(path.codec);
++    const hda::Widget *dac = codec ? findWidget(codec, path.dac) : nullptr;
++    if (!dac) return 0;
++    const uint32_t node = (dac->caps & hda::kWidgetCapsFormatOverride) ? dac->node : codec->audioGroup;
++    uint32_t pcm = 0;
++    getParameter(path.codec, node, hda::kParamPCMSupport, &pcm);
++    constexpr uint32_t rateBits = 0x0fff;
++    constexpr uint32_t lineOutOnlyRates = (1u << 9) | (1u << 10);
++    return pcm & (path.pin == 0x0b ? rateBits : (rateBits & ~lineOutOnlyRates));
++}
++
++void IOAudioHDAController::startConverters(bool input, int group, uint8_t streamTag, uint16_t format) {
+     uint32_t payload = static_cast<uint32_t>(streamTag) << 4;
+     if (input) {
+         if (inputPathValid) sendVerb(inputPath.codec, inputPath.adc, hda::kVerbSetStreamChannel, payload, nullptr);
+@@ -1150,7 +1175,11 @@ void IOAudioHDAController::startConverters(bool input, int group, uint8_t stream
+     if (splitOutputs) {
+         // This device takes its DAC (possibly shared): attach it to our stream, then only its pin plays.
+         if (!outputPathValid[group]) return;
++        routeSoundBlasterZ(outputPaths[group]);
+         if (outputKind[group] == hda::kKindHDMI) prepareHDMIStream(group);
++        if (soundBlasterZReady && (outputPaths[group].pin == 0x0b || outputPaths[group].pin == 0x0f)) {
++            sendVerb16(outputPaths[group].codec, outputPaths[group].dac, hda::kVerbSetConverterFormat, format);
++        }
+         sendVerb(outputPaths[group].codec, outputPaths[group].dac, hda::kVerbSetStreamChannel, payload, nullptr);
+         if (group == mirrorGroup) {   // the other HDMI pins take the same stream
+             for (int k = 0; k < numMirrors; k++) {
+@@ -1176,6 +1205,64 @@ void IOAudioHDAController::startConverters(bool input, int group, uint8_t stream
+     }
+ }
+ 
++// SBZ board and GPIO sequences are based on Linux sound/hda/codecs/ca0132.c.
++void IOAudioHDAController::initializeSoundBlasterZ(const hda::Codec &codec) {
++    if (codec.vendorID != 0x11020011) return;
++    IOMemoryMap *map = pciDevice->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
++    if (!map) {
++        setProperty("SoundBlasterZState", "BAR2 unavailable");
++        return;
++    }
++    if (map->getLength() < 0xc10) {
++        setProperty("SoundBlasterZState", "BAR2 too small");
++        map->release();
++        return;
++    }
++    auto *boardRegisters = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
++    static const struct { uint16_t offset; uint32_t value; } writes[] = {
++        {0x400, 0}, {0x408, 0}, {0x40c, 0}, {0x01c, 0x00820680},
++        {0xc0c, 0x83}, {0xc00, 0x30}, {0xc04, 0},
++        {0xc0c, 3}, {0xc0c, 3}, {0xc0c, 3}, {0xc0c, 3},
++        {0xc08, 0xc1}, {0xc08, 0xf1}, {0xc08, 1},
++        {0xc08, 0xc7}, {0xc08, 0xc1}, {0xc04, 0x80},
++    };
++    for (const auto &write : writes) OSWriteLittleInt32(boardRegisters, write.offset, write.value);
++    map->release();
++
++    const uint8_t address = codec.address;
++    const uint8_t group = codec.audioGroup;
++    sendVerb(address, group, hda::kVerbSetPowerState, 0, nullptr);
++    sendVerb(address, group, 0x793, 0x00, nullptr);
++    sendVerb(address, group, 0x794, 0x53, nullptr);
++    sendVerb(address, group, 0x790, 0x23, nullptr);
++    sendVerb(address, group, 0x717, 0x07, nullptr); // GPIO direction
++    sendVerb(address, group, 0x716, 0x07, nullptr); // GPIO enable mask
++    sendVerb(address, group, 0x715, 0x04, nullptr); // GPIO data
++    sendVerb(address, group, 0x715, 0x06, nullptr);
++    soundBlasterZReady = true;
++    setProperty("SoundBlasterZState", "board GPIO initialized");
++}
++
++void IOAudioHDAController::routeSoundBlasterZ(const hda::OutputPath &path) {
++    const bool headphones = path.pin == 0x0f;
++    if (!soundBlasterZReady || (!headphones && path.pin != 0x0b)) return;
++    IOMemoryMap *map = pciDevice->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
++    if (!map) return;
++    if (map->getLength() >= 0x322) {
++        auto *boardRegisters = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
++        OSWriteLittleInt16(boardRegisters, 0x320, headphones ? 0x107 : 0x007);
++        OSWriteLittleInt16(boardRegisters, 0x320, 0x104);
++        OSWriteLittleInt16(boardRegisters, 0x320, headphones ? 0x001 : 0x101);
++        setProperty("SoundBlasterZRoute", headphones ? "headphones" : "line out");
++    }
++    map->release();
++    uint32_t status = 0;
++    if (sendVerb(path.codec, 0x15, 0xf01, 0, &status) && status == 0) {
++        sendVerb(path.codec, 0x15, 0x717, 0x0d, nullptr);
++        sendVerb(path.codec, 0x15, 0x718, headphones ? 0x12 : 0x18, nullptr);
++    }
++}
++
+ void IOAudioHDAController::stopConverters(bool input, int group) {
+     // Only detach the converters from the stream; pins and amps stay on (no pops).
+     if (input) {
+diff --git a/IOAudioHDA/IOAudioHDAController.hpp b/IOAudioHDA/IOAudioHDAController.hpp
+index ce4d64b..2e24558 100644
+--- a/IOAudioHDA/IOAudioHDAController.hpp
++++ b/IOAudioHDA/IOAudioHDAController.hpp
+@@ -53,7 +53,8 @@ public:
+     uint32_t streamBase(bool input, int group = 0) const {
+         return input ? inputStream : outputStream + streamSlot[group] * hda::kSDSize;
+     }
+-    void startConverters(bool input, int group, uint8_t streamTag);
++    void startConverters(bool input, int group, uint8_t streamTag, uint16_t format);
++    uint32_t soundBlasterZOutputRates(int group);
+     void stopConverters(bool input, int group);
+     bool getVolumeRange(bool input, int group, uint32_t *numSteps, uint32_t *stepSize, uint32_t *offset) const;
+     void setVolume(bool input, int group, uint32_t gain, bool mute);
+@@ -261,6 +262,9 @@ private:
+ 
+     OSDictionary *probeCodec(uint32_t address);
+     OSArray *probeWidgets(hda::Codec *codec);
++    void initializeSoundBlasterZ(const hda::Codec &codec);
++    void routeSoundBlasterZ(const hda::OutputPath &path);
++    bool soundBlasterZReady {false};
+     void readConnections(hda::Codec *codec, hda::Widget *widget, char *line, size_t size);
+ 
+     const hda::Widget *findWidget(const hda::Codec *codec, uint32_t node) const {
+diff --git a/IOAudioHDA/IOAudioHDAEngine.cpp b/IOAudioHDA/IOAudioHDAEngine.cpp
+index 07500b8..fc0d150 100644
+--- a/IOAudioHDA/IOAudioHDAEngine.cpp
++++ b/IOAudioHDA/IOAudioHDAEngine.cpp
+@@ -25,6 +25,18 @@ OSDefineMetaClassAndStructors(IOAudioHDAEngine, IOAudioEngine)
+ namespace {
+ 
+ constexpr UInt32   kSampleRate      = 48000;
++// HDA PCM capability bit and SDnFMT clock fields for the stereo modes under test.
++constexpr struct {
++    uint32_t hz;
++    uint32_t capability;
++    uint16_t clock;
++} kAdditionalRates[] = {
++    {44100, 1u << 5, 1u << 14},  // 44.1 kHz base clock
++    {88200, 1u << 7, (1u << 14) | (1u << 11)},  // 44.1 kHz base clock, x2
++    {96000, 1u << 8, 1u << 11},  // 48 kHz base clock, x2
++    {176400, 1u << 9, (1u << 14) | (3u << 11)},  // 44.1 kHz base clock, x4
++    {192000, 1u << 10, 3u << 11},  // 48 kHz base clock, x4
++};
+ constexpr UInt32   kChannels        = 2;
+ constexpr UInt32   kFramesPerBuffer = 32768;                // ~683 ms at 48 kHz
+ constexpr UInt32   kBDLEntries      = 2;
+@@ -47,8 +59,8 @@ struct BDLEntry {
+     uint32_t flags;      // bit 0: interrupt on completion (unused)
+ };
+ 
+-uint64_t framesToNanos(uint64_t frames) {
+-    return (frames / kSampleRate) * kNanosPerSecond + ((frames % kSampleRate) * kNanosPerSecond) / kSampleRate;
++uint64_t framesToNanos(uint64_t frames, uint32_t sampleRate) {
++    return (frames / sampleRate) * kNanosPerSecond + ((frames % sampleRate) * kNanosPerSecond) / sampleRate;
+ }
+ 
+ } // namespace
+@@ -213,6 +225,15 @@ bool IOAudioHDAEngine::initHardware(IOService *provider) {
+ 
+     stream->setSampleBuffer(sampleBuffer, bufferSize);
+     stream->addAvailableFormat(&format, &rate, &rate);
++    if (!input) {
++        supportedRates = controller->soundBlasterZOutputRates(group);
++        setProperty("SoundBlasterZPCMRateMask", supportedRates, 32);
++        for (const auto &mode : kAdditionalRates) {
++            if (!(supportedRates & mode.capability)) continue;
++            IOAudioSampleRate additional = {mode.hz, 0};
++            stream->addAvailableFormat(&format, &additional, &additional);
++        }
++    }
+     stream->setFormat(&format);
+     addAudioStream(stream);
+     stream->release();
+@@ -254,7 +275,7 @@ void IOAudioHDAEngine::free() {
+ 
+ IOReturn IOAudioHDAEngine::performAudioEngineStart() {
+     if (!resetStream()) return kIOReturnError;
+-    controller->startConverters(input, group, streamTag);
++    controller->startConverters(input, group, streamTag, hdaFormat);
+     restoreLevels();   // a shared DAC takes this device's own volume
+ 
+     lastFrame = 0;
+@@ -271,6 +292,33 @@ IOReturn IOAudioHDAEngine::performAudioEngineStart() {
+     return kIOReturnSuccess;
+ }
+ 
++IOReturn IOAudioHDAEngine::performFormatChange(IOAudioStream *, const IOAudioStreamFormat *format,
++                                             const IOAudioSampleRate *rate) {
++    const UInt8 depth = deepSamples ? 24 : 16;
++    const UInt8 width = deepSamples ? 32 : 16;
++    if (format && (format->fNumChannels != kChannels || format->fBitDepth != depth ||
++                   format->fBitWidth != width)) return kIOReturnUnsupported;
++    if (!rate) return kIOReturnSuccess;
++    if (rate->fraction || running) return kIOReturnUnsupported;
++
++    const uint16_t baseFormat = deepSamples ? hda::kFormat48k24Stereo : hda::kFormat48k16Stereo;
++    uint16_t clock = 0;
++    if (rate->whole != kSampleRate) {
++        bool supported = false;
++        for (const auto &mode : kAdditionalRates) {
++            if (rate->whole != mode.hz || !(supportedRates & mode.capability)) continue;
++            clock = mode.clock;
++            supported = true;
++            break;
++        }
++        if (!supported) return kIOReturnUnsupported;
++    }
++
++    hdaFormat = baseFormat | clock;
++    sampleRate = rate->whole;
++    return kIOReturnSuccess;
++}
++
+ IOReturn IOAudioHDAEngine::performAudioEngineStop() {
+     running = false;
+     timer->cancelTimeout();
+@@ -299,7 +347,7 @@ void IOAudioHDAEngine::checkWrap() {
+     if (frame < lastFrame) {
+         // The buffer wrapped `frame` frames ago: report the exact wrap time.
+         uint64_t elapsed = 0;
+-        nanoseconds_to_absolutetime(framesToNanos(frame), &elapsed);
++        nanoseconds_to_absolutetime(framesToNanos(frame, sampleRate), &elapsed);
+         AbsoluteTime stamp = now - elapsed;
+         takeTimeStamp(true, &stamp);
+     }
+@@ -360,6 +408,7 @@ bool IOAudioHDAEngine::createControls() {
+     }
+ 
+     volume = static_cast<SInt32>(offset ? offset : steps);
++    if (softwareVolume) volume = kSoftwareSteps / 2;
+     muted = false;
+     levelSteps = steps;
+     leftLevel = rightLevel = volume;
+diff --git a/IOAudioHDA/IOAudioHDAEngine.hpp b/IOAudioHDA/IOAudioHDAEngine.hpp
+index 163673d..d07e7fb 100644
+--- a/IOAudioHDA/IOAudioHDAEngine.hpp
++++ b/IOAudioHDA/IOAudioHDAEngine.hpp
+@@ -37,6 +37,8 @@ public:
+ 
+     IOReturn performAudioEngineStart() override;
+     IOReturn performAudioEngineStop() override;
++    IOReturn performFormatChange(IOAudioStream *audioStream, const IOAudioStreamFormat *newFormat,
++                                 const IOAudioSampleRate *newSampleRate) override;
+     UInt32 getCurrentSampleFrame() override;
+ 
+     IOReturn clipOutputSamples(const void *mixBuf, void *sampleBuf, UInt32 firstSampleFrame,
+@@ -53,6 +55,8 @@ private:
+     uint8_t streamTag {1};
+     // Sample format, from the controller: 16-bit, or 24-bit samples in 32-bit containers.
+     uint16_t hdaFormat {0x0011};
++    uint32_t sampleRate {48000};
++    uint32_t supportedRates {0};
+     bool deepSamples {false};
+     uint32_t bytesPerFrame {4};
+     uint32_t bufferSize {0};
+diff --git a/IOAudioHDA/Info.plist b/IOAudioHDA/Info.plist
+index 83fa4af..7562c2d 100644
+--- a/IOAudioHDA/Info.plist
++++ b/IOAudioHDA/Info.plist
+@@ -34,6 +34,8 @@
+ 			<string>IOPCIDevice</string>
+ 			<key>IOPCIClassMatch</key>
+ 			<string>0x04030000&amp;0xffff0000</string>
++			<key>IOPCIPrimaryMatch</key>
++			<string>0x00121102</string>
+ 			<key>IOProbeScore</key>
+ 			<integer>10000</integer>
+ 		</dict>
